@@ -39,6 +39,31 @@ def _write_yaml_and_chmod(path: Path, data: dict) -> None:
     os.chmod(path, 0o777)
 
 
+def _homes_with_devices(path: Path) -> set[str]:
+    """Names of the homes in an already-exported config that have devices.
+
+    Blocking - run it in an executor. A missing or unreadable file has
+    nothing worth protecting, so it counts as no homes.
+    """
+    try:
+        cfg = yaml.safe_load(path.read_text()) or {}
+        homes = cfg.get("account data") or cfg.get("exported_homes") or {}
+        return {name for name, home in homes.items() if home.get("devices")}
+    except (OSError, yaml.YAMLError, AttributeError):
+        return set()
+
+
+def _is_token_expired(reply: Any) -> bool:
+    """Whether a reply is `{"error": {"msg": "Access-Token Expired", "code": 4031021}}`."""
+    error = reply.get("error") if isinstance(reply, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return (
+        error.get("code") == TOKEN_EXPIRED_CODE
+        or str(error.get("msg") or "").lower() == "access-token expired"
+    )
+
+
 async def _vendor_error(resp: aiohttp.ClientResponse) -> str:
     """The vendor's own reason for an error response, for the log.
 
@@ -128,6 +153,13 @@ def _decode_sensor_schedules(raw_schedules) -> dict:
 # the number is findable from a bug report that only quotes error 4001007.
 PASSWORD_MAX_LENGTH = 16
 
+TOKEN_EXPIRED_CODE = 4031021
+
+# Refresh this long before the token's stated expiry. The cloud judges expiry
+# by its own clock, and a daily refresh lands within seconds of a 7-day
+# token's last moment every seventh run. Proxy-alt/cync-lan#67.
+TOKEN_REFRESH_MARGIN = datetime.timedelta(hours=1)
+
 
 class CyncCloudAPI:
     api_timeout: int = 8
@@ -146,6 +178,11 @@ class CyncCloudAPI:
     # rather than only on disk so a consumer does not have to scrape a
     # directory to notice something arrived.
     last_firmware_capture: Optional[dict] = None
+    # True when only a new login can help: no usable cached token, or the
+    # cloud rejected the refresh. Stays False for network failures and vendor
+    # outages, so a caller can prompt for reauthentication without doing so
+    # every time the internet drops.
+    needs_reauth: bool = False
     _instance: "CyncCloudAPI" = None
 
     def __init__(self, config: Optional[CyncConfig] = None, **kwargs: Any) -> None:
@@ -169,6 +206,8 @@ class CyncCloudAPI:
         self.auth_cache_file = self.config.cloud_auth_path
         self.api_timeout = kwargs.get("api_timeout", 8)
         self.lp = kwargs.get("lp", self.lp)
+        # Homes whose properties the last export could not fetch.
+        self._failed_homes: set[str] = set()
         session = kwargs.get("session")
         if session is not None:
             # Accept a caller-owned aiohttp session (e.g. Home Assistant's
@@ -270,16 +309,26 @@ class CyncCloudAPI:
     async def check_token(self) -> bool:
         """Check if we need to request a new OTP code for 2FA authentication."""
         lp = f"{self.lp}:check_tkn:"
+        self.needs_reauth = False
         self.token_cache = await self.read_token_cache()
         if not self.token_cache:
             logger.debug(f"{lp} No cached token found, requesting OTP...")
+            self.needs_reauth = True
             return False
-        if self.token_cache.expires_at < datetime.datetime.now(datetime.UTC):
+        now = datetime.datetime.now(datetime.UTC)
+        expires_at = self.token_cache.expires_at
+        if expires_at - TOKEN_REFRESH_MARGIN < now:
             # try refreshing first
-            succ = await self.refresh_access_token()
-            if not succ:
-                logger.debug(f"{lp} Token expired, requesting OTP...")
-            return succ
+            if await self.refresh_access_token():
+                return True
+            if expires_at > now:
+                # Only the early refresh failed. The token still works, and
+                # request_device_data retries if the cloud disagrees.
+                logger.debug(f"{lp} Early refresh failed, token is still valid")
+                self.needs_reauth = False
+                return True
+            logger.debug(f"{lp} Token expired, requesting OTP...")
+            return False
 
         else:
             logger.debug(f"{lp} Token is valid, using cached token")
@@ -322,6 +371,7 @@ class CyncCloudAPI:
         return True
 
     async def refresh_access_token(self) -> bool:
+        await self._check_session()
         return await self._send_tkn_post(
             f"{CYNC_API_BASE}user/token/refresh",
             {"refresh_token": self.token_cache.refresh_token},
@@ -432,6 +482,12 @@ class CyncCloudAPI:
                     f"{lp} Failed to authenticate: HTTP {resp.status}: "
                     f"{await _vendor_error(resp)}"
                 )
+                # A 4xx is the cloud's verdict on the credentials, except for
+                # 408 (timeout) and 429 (rate limit), which pass by themselves.
+                self.needs_reauth = 400 <= resp.status < 500 and resp.status not in (
+                    408,
+                    429,
+                )
                 return False
             iat = datetime.datetime.now(datetime.UTC)
             token_data = await resp.json()
@@ -499,50 +555,48 @@ class CyncCloudAPI:
                 f"{lp} Token cache encrypted and written successfully to: {self.auth_cache_file}"
             )
             self.token_cache = tkn
+            self.needs_reauth = False
             return True
         except Exception as e:
             logger.error(f"{lp} Failed to write encrypted token cache: {e}")
             return False
 
     async def request_device_data(self):
-        """Get a list of Cync homes that have their own devices for a particular account."""
+        """Get a list of Cync homes that have their own devices for a particular account.
+
+        An expired token is refreshed and the request retried once. Any other
+        error reply is returned as is: `{"error": {...}}` instead of a list.
+        """
+        lp = f"{self.lp}:get_devices:"
+        ret = await self._get_devices_once()
+        if _is_token_expired(ret):
+            logger.info(f"{lp} Access-Token expired, refreshing it...")
+            if await self.refresh_access_token():
+                ret = await self._get_devices_once()
+                if _is_token_expired(ret):
+                    # A token issued moments ago is refused too.
+                    self.needs_reauth = True
+            if _is_token_expired(ret):
+                logger.error(f"{lp} Access-Token expired and could not be refreshed")
+        return ret
+
+    async def _get_devices_once(self):
         lp = f"{self.lp}:get_devices:"
         await self._check_session()
         user_id = self.token_cache.user_id
-        access_token = self.token_cache.access_token
-        api_devices_url = f"{CYNC_API_BASE}user/{user_id}/subscribe/devices"
-        headers = {"Access-Token": access_token}
-        sesh = self.http_session
         try:
-            r = await sesh.get(
-                api_devices_url,
-                headers=headers,
+            r = await self.http_session.get(
+                f"{CYNC_API_BASE}user/{user_id}/subscribe/devices",
+                headers={"Access-Token": self.token_cache.access_token},
                 timeout=aiohttp.ClientTimeout(total=self.api_timeout),
             )
+            return await r.json()
         except aiohttp.ClientResponseError as e:
             logger.error(f"{lp} Failed to get devices: {e}")
-            raise e
+            raise
         except json.JSONDecodeError as je:
             logger.error(f"{lp} Failed to decode JSON: {je}")
-            raise je
-        except KeyError as ke:
-            logger.error(f"{lp} Failed to get key from JSON: {ke}")
-            raise ke
-        else:
-            ret = await r.json()
-
-        # {'error': {'msg': 'Access-Token Expired', 'code': 4031021}}
-        if "error" in ret:
-            error_data = ret["error"]
-            if (
-                "msg" in error_data
-                and error_data["msg"]
-                and error_data["msg"].lower() == "access-token expired"
-            ):
-                logger.error(f"{lp} Access-Token expired, you need to re-authenticate!")
-                # logger.error(f"{lp} Access-Token expired, re-authenticating...")
-                # return self.get_devices(*self.authenticate_2fa())
-        return ret
+            raise
 
     async def get_cync_home_properties(self, product_id: str, device_id: str):
         """
@@ -566,6 +620,7 @@ class CyncCloudAPI:
             ret = await r.json()
         except aiohttp.ClientResponseError as e:
             logger.error(f"{lp} Failed to get device properties: {e}")
+            raise
         except json.JSONDecodeError as je:
             logger.error(f"{lp} Failed to decode JSON: {je}")
             raise je
@@ -763,7 +818,14 @@ class CyncCloudAPI:
         return target
 
     async def export_config_file(self) -> bool:
-        """Get Cync devices from the cloud"""
+        """Get Cync devices from the cloud.
+
+        Returns False, leaving any existing config file untouched, when the
+        cloud answers with an error or when saving the reply would drop a
+        known home because its devices could not be fetched. Consumers treat a
+        device missing from this file as removed from the account, so a failed
+        export must never be written. Proxy-alt/cync-lan#67.
+        """
         if self.config.export_source is not None:
             logger.warning(
                 f"{self.lp} The source for export has been configured as a file: {self.config.export_source} "
@@ -796,9 +858,29 @@ class CyncCloudAPI:
         else:
             # use the cloud
             exported_data = await self.request_device_data()
+            if not isinstance(exported_data, list):
+                logger.error(
+                    f"{self.lp} Export failed, keeping the existing config. "
+                    f"The Cync cloud answered: {exported_data}"
+                )
+                return False
         cync_lan_cfg = await self._parse_raw_export(exported_data)
         # write config to file in YAML format
         base_cfg_path = Path(self.config.config_file_path)
+        if self.config.export_source is None and self.config.overwrite_config_file:
+            known = await asyncio.get_running_loop().run_in_executor(
+                None, _homes_with_devices, base_cfg_path
+            )
+            lost = known & self._failed_homes
+            exported_homes = cync_lan_cfg["exported_homes"].values()
+            if known and not any(home["devices"] for home in exported_homes):
+                lost = known
+            if lost:
+                logger.error(
+                    f"{self.lp} Export returned no devices for known home(s) "
+                    f"{sorted(lost)}, keeping the existing config"
+                )
+                return False
         raw_cfg_file_out = base_cfg_path
         if self.config.overwrite_config_file is False:
             counter = 1
@@ -827,6 +909,7 @@ class CyncCloudAPI:
         """Take exported cloud data and format it into a working config dict to be dumped in YAML format."""
         lp = f"{self.lp}:parse export:"
         new_cfg = {}
+        self._failed_homes = set()
         # What we get from the Cync cloud API
         base_file_path = Path(self.config.config_dir) / "raw_mesh.cync"
         raw_file_out = base_file_path
@@ -844,6 +927,10 @@ class CyncCloudAPI:
                 raw_home["properties"] = await self.get_cync_home_properties(
                     raw_home["product_id"], raw_home["id"]
                 )
+                error = raw_home["properties"].get("error")
+                # 4041009: this home has no properties, which is a real answer
+                if error and error.get("code") != 4041009:
+                    self._failed_homes.add(raw_home["name"])
             if "bulbsArray" not in raw_home["properties"]:
                 logger.debug(
                     f"{lp} No 'bulbsArray' in Cync home: '{raw_home['name']}' properties (safely ignore), skipping..."

@@ -7,6 +7,21 @@ Assistant `cync_lan` custom_component's own version scheme - all three are
 versioned and released separately. See the root `README.md`/`RELEASING.md`
 on `feature/ha-custom-component` for how the three artifacts relate.
 
+### 0.16.3
+
+**A failed export no longer replaces a good config.** When the cloud answered
+"Access-Token Expired", the error was parsed as an account with no homes and an
+empty config was written over the real one. Home Assistant then removed every
+device ([cync-lan#67](https://github.com/Proxy-alt/cync-lan/issues/67)).
+
+- An expired token is refreshed and the request retried once.
+- Tokens are refreshed an hour before they expire, not just after.
+- `export_config_file()` returns False and keeps the existing file when the
+  cloud answers with an error, when the export has no devices at all, or when
+  the devices of a home already in the file could not be fetched.
+- New `CyncCloudAPI.needs_reauth`: True when only a new login can help, False
+  for network failures and outages.
+
 ### 0.16.2
 
 **Dropped connections are cleaned up straight away.** When a device reset its

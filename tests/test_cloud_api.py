@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -649,3 +650,195 @@ async def test_a_password_is_truncated_but_never_trimmed(_credentials, monkeypat
         _credentials.with_credentials("u@e.com", "MyPasswordIsCool "),
     )
     assert sent["password"] == "MyPasswordIsCool", "only the 17th character goes"
+
+
+# --------------------------------------------------------------------------
+# A failed export must never replace a good config. Consumers delete every
+# device missing from the file, so writing an empty one wiped whole installs
+# when the token expired mid-refresh. Proxy-alt/cync-lan#67.
+# --------------------------------------------------------------------------
+
+_EXPIRED = {"error": {"msg": "Access-Token Expired", "code": 4031021}}
+_NEW_TOKENS = {
+    "access_token": "new-access",
+    "refresh_token": "new-refresh",
+    "expire_in": 604800,
+}
+
+
+class _Reply:
+    def __init__(self, payload, status=200):
+        self.payload = payload
+        self.status = status
+        self.ok = status < 400
+
+    async def json(self):
+        return self.payload
+
+    async def text(self):
+        return json.dumps(self.payload)
+
+
+class _FakeCloud:
+    """Replays queued replies; an exception in the queue is raised."""
+
+    def __init__(self, gets=(), posts=()):
+        self.gets, self.posts = list(gets), list(posts)
+        self.tokens_used = []
+
+    @staticmethod
+    def _next(queue):
+        reply = queue.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def get(self, url, headers=None, **kwargs):
+        self.tokens_used.append(headers["Access-Token"])
+        return self._next(self.gets)
+
+    async def post(self, url, **kwargs):
+        return self._next(self.posts)
+
+
+async def _export_api(tmp_path, cloud, expires_in=86400):
+    """A client with a real on-disk token cache and an existing good config."""
+    from cync_lan.structs import ComputedTokenStruct
+
+    api = CyncCloudAPI(
+        config=CyncConfig(config_dir=str(tmp_path), secret_key="k"), session=cloud
+    )
+    await api.write_token_cache(
+        ComputedTokenStruct(
+            access_token="old-access",
+            refresh_token="old-refresh",
+            user_id=1,
+            authorize="a",
+            expire_in=604800,
+            issued_at=datetime.datetime.now(datetime.UTC)
+            - datetime.timedelta(seconds=604800 - expires_in),
+        )
+    )
+    cfg = Path(api.config.config_file_path)
+    cfg.write_text(GOOD_CONFIG)
+    return api, cfg
+
+
+GOOD_CONFIG = "exported_homes:\n  Our Home:\n    devices:\n      5: {name: Lamp}\n"
+
+
+async def test_expired_token_is_refreshed_and_the_export_retried(tmp_path):
+    cloud = _FakeCloud(
+        gets=[_Reply(_EXPIRED, 403), _Reply([_minimal_home()])],
+        posts=[_Reply(_NEW_TOKENS)],
+    )
+    api, cfg = await _export_api(tmp_path, cloud)
+
+    assert await api.export_config_file() is True
+    assert cloud.tokens_used == ["old-access", "new-access"]
+    assert "Utility Room Light" in cfg.read_text()
+    assert api.needs_reauth is False
+
+
+@pytest.mark.parametrize(
+    ("posts", "needs_reauth"),
+    [
+        ([_Reply({"error": {"msg": "bad token", "code": 1}}, 400)], True),
+        ([_Reply({}, 503)], False),
+        ([_Reply({}, 429)], False),
+        ([TimeoutError()], False),
+    ],
+    ids=["rejected", "outage", "rate-limited", "timeout"],
+)
+async def test_failed_refresh_keeps_the_existing_config(tmp_path, posts, needs_reauth):
+    cloud = _FakeCloud(gets=[_Reply(_EXPIRED, 403)], posts=posts)
+    api, cfg = await _export_api(tmp_path, cloud)
+
+    assert await api.export_config_file() is False
+    assert cfg.read_text() == GOOD_CONFIG
+    assert api.needs_reauth is needs_reauth
+
+
+async def test_expiry_is_retried_only_once(tmp_path):
+    cloud = _FakeCloud(
+        gets=[_Reply(_EXPIRED, 403), _Reply(_EXPIRED, 403)],
+        posts=[_Reply(_NEW_TOKENS)],
+    )
+    api, cfg = await _export_api(tmp_path, cloud)
+
+    assert await api.export_config_file() is False
+    assert cfg.read_text() == GOOD_CONFIG
+    assert api.needs_reauth is True
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": {"msg": "server busy", "code": 5000000}},
+        [],
+        [{"name": "Our Home", "id": 1, "properties": {}}],
+    ],
+    ids=["other-error", "empty-list", "home-without-devices"],
+)
+async def test_an_export_without_devices_keeps_the_existing_config(tmp_path, reply):
+    api, cfg = await _export_api(tmp_path, _FakeCloud(gets=[_Reply(reply)]))
+
+    assert await api.export_config_file() is False
+    assert cfg.read_text() == GOOD_CONFIG
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_one_failing_home_blocks_the_export_only_if_it_had_devices(
+    tmp_path, known
+):
+    """A home that has never exported must not block the others forever."""
+    other = {**_minimal_home(), "name": "Cabin"}
+    failing = {
+        "name": "Our Home" if known else "Shared Home",
+        "id": 2,
+        "product_id": "p",
+    }
+    cloud = _FakeCloud(
+        gets=[
+            _Reply([other, failing]),
+            _Reply({"error": {"msg": "server busy", "code": 5000000}}, 500),
+        ]
+    )
+    api, cfg = await _export_api(tmp_path, cloud)
+
+    assert await api.export_config_file() is not known
+    assert ("Cabin" in cfg.read_text()) is not known
+
+
+async def test_a_first_export_with_no_existing_config_is_written(tmp_path):
+    api, cfg = await _export_api(tmp_path, _FakeCloud(gets=[_Reply([])]))
+    cfg.unlink()
+
+    assert await api.export_config_file() is True
+    assert cfg.exists()
+
+
+async def test_token_is_refreshed_before_it_expires(tmp_path):
+    cloud = _FakeCloud(posts=[_Reply(_NEW_TOKENS)])
+    api, _ = await _export_api(tmp_path, cloud, expires_in=30)
+
+    assert await api.check_token() is True
+    assert api.token_cache.access_token == "new-access"
+
+
+async def test_failed_early_refresh_still_uses_the_valid_token(tmp_path):
+    cloud = _FakeCloud(posts=[_Reply({}, 400)])
+    api, _ = await _export_api(tmp_path, cloud, expires_in=30)
+
+    assert await api.check_token() is True
+    assert api.token_cache.access_token == "old-access"
+    assert api.needs_reauth is False
+
+
+async def test_missing_token_cache_needs_reauth(tmp_path):
+    api = CyncCloudAPI(
+        config=CyncConfig(config_dir=str(tmp_path), secret_key="k"),
+        session=_FakeCloud(),
+    )
+    assert await api.check_token() is False
+    assert api.needs_reauth is True
