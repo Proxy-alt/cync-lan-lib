@@ -86,6 +86,18 @@ class nCyncServer:
             if not d.is_closed() and not d.is_app
         ]
 
+    def revote_offline(self) -> int:
+        """Re-run every device's offline vote against the current pool.
+
+        Called when a device session closes. Votes are otherwise only counted
+        when a stale report arrives, so if the reports came in while dead
+        bridges were still in the pool, nothing would count them again once
+        those bridges were gone. Returns how many devices went offline.
+        """
+        if g.mqtt_client is None or self.shutting_down:
+            return 0
+        return sum(dev.revote_stale() for dev in list(self.node_devices.values()))
+
     async def get_dev_tcp_pool(self) -> list[CyncTCPSession]:
         """Awaitable alias for get_dev_tcp_pool_sync.
 

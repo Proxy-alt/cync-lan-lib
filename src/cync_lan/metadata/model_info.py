@@ -990,6 +990,15 @@ device_type_map = {
             "(see that entry's notes).",
         ],
     ),
+    127: DeviceTypeInfo(
+        type=DeviceClassification.LIGHT,
+        model_name="Dynamic Effects Outdoor Smart Eave Lights",
+        model_id="CEV100CDOD",
+        protocol=DeviceProtocol(TCP=True),
+        capabilities=LightCapabilities(color=True, tunable_white=True, dynamic=True),
+        characteristics=LightCharacteristics(min_kelvin=2000, max_kelvin=7000),
+        notes=["Identified by @nathandlawrence in baudneo/cync-lan#48."],
+    ),
     128: DeviceTypeInfo(
         type=DeviceClassification.LIGHT,
         model_name="Dimmable A19 Bulb",

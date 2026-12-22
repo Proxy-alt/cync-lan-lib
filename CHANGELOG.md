@@ -7,6 +7,44 @@ Assistant `cync_lan` custom_component's own version scheme - all three are
 versioned and released separately. See the root `README.md`/`RELEASING.md`
 on `feature/ha-custom-component` for how the three artifacts relate.
 
+### 0.17.0
+
+Fixes from [baudneo/cync-lan](https://github.com/baudneo/cync-lan), the
+project this one is forked from, adapted to this codebase. Thanks to
+@crdson93, @jsandai and @nathandlawrence, who found and wrote them. In this
+library they are covered by tests, not yet confirmed on hardware.
+
+- **Bulbs switched off at the wall now go offline.** Bridges report a dead
+  device only for about three minutes after being asked for mesh info, and we
+  asked only on connect. Each bridge is now asked every 90 seconds. Set
+  `CYNC_MESH_REFRESH_SECS` to change that, 0 to switch it off. Does not run on
+  connections in cloud passthrough. (@crdson93,
+  [#43](https://github.com/baudneo/cync-lan/pull/43))
+- **A device goes offline when most bridges say so,** not all of them. A bridge
+  that never mentions the device used to keep it online for good. Votes are now
+  counted per bridge instead of per report, and counted again when a bridge
+  disconnects. (@crdson93, [#41](https://github.com/baudneo/cync-lan/pull/41),
+  [#42](https://github.com/baudneo/cync-lan/pull/42))
+- **Devices are told the real time.** Every connecting device was sent the same
+  captured packet, which says 10 March 2024. It now carries the current local
+  time and UTC offset. (@jsandai,
+  [#65](https://github.com/baudneo/cync-lan/pull/65))
+- **Factory-reset Wi-Fi devices can connect without the cloud.** Their first
+  packet, `0x03`, was dropped as unknown and they never logged in. With cloud
+  passthrough on, the cloud still answers it. (@jsandai,
+  [#63](https://github.com/baudneo/cync-lan/pull/63))
+- **Commands go out through the target's own connection** when it has one, plus
+  random others as before. A device out of Bluetooth range of the bridges picked
+  could miss them. (@nathandlawrence,
+  [#51](https://github.com/baudneo/cync-lan/pull/51))
+- **Outdoor Smart Eave Lights (type 127) are supported.** (@nathandlawrence,
+  [#48](https://github.com/baudneo/cync-lan/pull/48);
+  [cync-lan#57](https://github.com/Proxy-alt/cync-lan/issues/57),
+  [cync-lan#59](https://github.com/Proxy-alt/cync-lan/issues/59))
+
+A device in the mesh but not in the config is now reported at most three times
+per connection, so the refresh does not cause repeated cloud exports.
+
 ### 0.16.3
 
 **A failed export no longer replaces a good config.** When the cloud answered

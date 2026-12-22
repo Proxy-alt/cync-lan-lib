@@ -1,4 +1,8 @@
 import struct
+from datetime import datetime
+from typing import Optional
+
+from cync_lan.const import LOCAL_TZ
 
 __all__ = [
     "PacketBuilder",
@@ -25,6 +29,9 @@ class PacketBuilder:
     APP_HEADERS = APP_REQUEST_HEADERS + APP_RESPONSE_HEADERS
 
     # Device packet families
+    # XLink activation: the first packet a factory-reset Wi-Fi device sends,
+    # before it has a device id and auth code to log in with.
+    DEVICE_REQUEST_X03 = (0x03,)
     DEVICE_REQUEST_X23 = (0x23,)
     DEVICE_REQUEST_XC3 = (0xC3,)
     DEVICE_REQUEST_XD3 = (0xD3,)
@@ -34,27 +41,29 @@ class PacketBuilder:
     DEVICE_REQUEST_X43 = (0x43,)
     DEVICE_REQUEST_XA3 = (0xA3,)
     DEVICE_REQUEST_XAB = (0xAB,)
-    DEVICE_REQUEST_HEADERS = (0x23, 0xC3, 0xD3, 0x83, 0x73, 0x7B, 0x43, 0xA3, 0xAB)
+    DEVICE_REQUEST_HEADERS = (
+        0x03,
+        0x23,
+        0xC3,
+        0xD3,
+        0x83,
+        0x73,
+        0x7B,
+        0x43,
+        0xA3,
+        0xAB,
+    )
 
     DEVICE_RESPONSE_AUTH_ACK = (0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00)
-    # This is a server->device response to the device's own 0xC3 "connection
-    # request" - not implemented anywhere in the Cync Android app (it only
-    # speaks the 0x13/0x18 "app" packet family), so there's no app-side class
-    # to read directly. Diffing this constant against two other real captures
-    # of the same ack from different devices 6 seconds apart (see
-    # docs/debugging_sessions/3 devices/Plug - Toggle Power/{Bulb,Plug}.md)
-    # strongly suggests the 11-byte body is a server-pushed current-time
-    # struct: [0]=0x0D fixed tag (meaning unknown) [1:3]=year BE (0x07E8=2024)
-    # [3]=month [4]=day [5]=day-of-week (Sunday=1 convention - this constant's
-    # day/dow bytes, 10/Sun, are internally consistent: 2024-03-10 was a
-    # Sunday) [6]=hour [7]=minute [8]=second (confirmed: this is the one byte
-    # that differed between the two real captures, by exactly their 6-second
-    # capture gap) [9:11]=unconfirmed, identical across all known samples.
-    # Medium-high confidence, not proven - the hour byte was off by one from
-    # the real captures' displayed capture time (plausibly a timezone
-    # artifact), and bytes 9-10 have no independent samples to disambiguate.
-    # Hardcoded and already working for local emulation; no code needs to
-    # build this dynamically today.
+    # The server's answer to a device's 0xC3 "connection request": the current
+    # local time. These exact bytes were captured on 2024-03-10 and used to be
+    # sent to every device as they are, setting its clock to that moment on
+    # each connect; build_c3_ack() now fills in the real time and this stays
+    # as the reference sample.
+    #   [5]=0x0D fixed tag (meaning unknown)  [6:8]=year BE  [8]=month  [9]=day
+    #   [10]=day of week, Sunday=1  [11]=hour  [12]=minute  [13]=second
+    #   [14:16]=UTC offset, signed BE, written as +/-HHMM (0xFE0C = -500)
+    # Layout worked out by @jsandai in baudneo/cync-lan#65.
     DEVICE_RESPONSE_CONNECTION_ACK = (
         0xC8,
         0x00,
@@ -79,6 +88,9 @@ class PacketBuilder:
     DEVICE_RESPONSE_X78_BASE = (0x78, 0x00, 0x00, 0x00)
     DEVICE_RESPONSE_X7B_BASE = (0x7B, 0x00, 0x00, 0x00)
 
+    # 0x03 is left out on purpose. The framer scans for these to resync after
+    # junk, and 0x03 is far too common inside payloads: a false match reads a
+    # random length and waits for data that never comes. See parse_raw_data().
     DEVICE_HEADERS = (0x23, 0xC3, 0xD3, 0x83, 0x73, 0x7B, 0x78, 0x43, 0xA3, 0xAB)
     ALL_HEADERS = DEVICE_HEADERS + APP_REQUEST_HEADERS + APP_RESPONSE_HEADERS
 
@@ -127,8 +139,49 @@ class PacketBuilder:
         return bytes([0xA3, 0x00, 0x00, 0x00, 0x07]) + queue_id + msg_id
 
     @staticmethod
-    def build_c3_ack() -> bytes:
-        return bytes(PacketBuilder.DEVICE_RESPONSE_CONNECTION_ACK)
+    def build_c3_ack(now: Optional[datetime] = None) -> bytes:
+        """Answer a 0xC3 connection request with the current local time.
+
+        now: defaults to the current time. A naive value is taken as local.
+        See DEVICE_RESPONSE_CONNECTION_ACK for the layout.
+        """
+        if now is None:
+            now = datetime.now(LOCAL_TZ)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=LOCAL_TZ)
+        offset_min = int(now.utcoffset().total_seconds()) // 60
+        sign = -1 if offset_min < 0 else 1
+        hours, minutes = divmod(abs(offset_min), 60)
+        return bytes(PacketBuilder.DEVICE_RESPONSE_CONNECTION_ACK[:6]) + struct.pack(
+            ">HBBBBBBh",
+            now.year,
+            now.month,
+            now.day,
+            now.isoweekday() % 7 + 1,  # Sunday = 1
+            now.hour,
+            now.minute,
+            now.second,
+            sign * (hours * 100 + minutes),
+        )
+
+    @staticmethod
+    def build_03_ack(device_id: bytes, auth_code: bytes) -> bytes:
+        """Answer an XLink activation (0x03) request.
+
+        0x08 | 4-byte BE length | 0x00 result | 4-byte device id |
+        2-byte BE auth length | auth code
+
+        The device stores both in flash, logs in with them straight away
+        (0x23) and does not send 0x03 again until its next factory reset. It
+        reads the auth code back as a C string, so it must be ASCII without
+        NUL bytes.
+        """
+        PacketBuilder._require_len("device_id", device_id, 4)
+        PacketBuilder._require_len("auth_code", auth_code, 16)
+        if b"\x00" in auth_code or not auth_code.isascii():
+            raise ValueError("auth_code must be 16 ASCII bytes with no NUL")
+        payload = b"\x00" + device_id + struct.pack(">H", 16) + auth_code
+        return bytes([0x08]) + struct.pack(">I", len(payload)) + payload
 
     @staticmethod
     def build_d3_ack() -> bytes:

@@ -5,13 +5,14 @@ import logging
 import logging.handlers
 import os
 import random
+import secrets
 import ssl
 import struct
 import sys
 import time
 from functools import partial
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from cync_lan import classify
 from cync_lan.const import (
@@ -417,6 +418,10 @@ def _warn_experimental_transport_unconfirmed(lp: str, name: str) -> None:
 # rather than racing to claim an ambiguous response) - not the (op_code,
 # msgId) pairing the real app itself uses, since cync-lan has no msgId of its
 # own to match against.
+# How often one connection reports the same unknown mesh device. Matches the
+# sightings the Home Assistant integration wants before it acts on one.
+MAX_UNKNOWN_DEVICE_REPORTS = 3
+
 _PENDING_XLINK_RESPONSES: Dict[int, "asyncio.Future"] = {}
 _XLINK_RESPONSE_LOCKS: Dict[int, asyncio.Lock] = {}
 
@@ -560,6 +565,38 @@ async def _await_xlink_notification(
             _PENDING_XLINK_RESPONSES.pop(op_code, None)
 
 
+def _pick_command_sessions(
+    tcp_pool: List["CyncTCPSession"], target_id: int, sub_id: int
+) -> List["CyncTCPSession"]:
+    """Choose which bridges a command goes out through.
+
+    The target's own connection first, if it has a usable one, then random
+    others up to CYNC_CMD_BROADCASTS. Picking all of them at random could
+    leave the target's own connection out and rely on the mesh to relay the
+    command, which a device out of Bluetooth range of the others never gets.
+    From @nathandlawrence, baudneo/cync-lan#51.
+    """
+    count = min(CYNC_CMD_BROADCASTS, len(tcp_pool))
+    own = None
+    # A high byte of 0x80 and up is a group address, whose low byte is not a
+    # device id. See set_group_power().
+    if sub_id < 0x80:
+        node = g.ncync_server.node_devices.get(target_id)
+        session = node.tcp_session if node is not None else None
+        # Membership in the pool is what says it is still connected:
+        # tcp_session is not cleared when a session closes.
+        own = next((s for s in tcp_pool if s is session), None)
+        # Same test broadcast_control_command() applies before writing.
+        if own is not None and (
+            own.observe_only or not (own.ready_to_control or own.mitm_mode)
+        ):
+            own = None
+    if own is None:
+        return random.sample(tcp_pool, k=count)
+    others = [s for s in tcp_pool if s is not own]
+    return [own] + random.sample(others, k=max(0, count - 1))
+
+
 async def broadcast_control_command(
     op: int,
     cmd_: int,
@@ -606,10 +643,7 @@ async def broadcast_control_command(
         )
         return False
 
-    tcp_connections: List["CyncTCPSession"] = random.sample(
-        tcp_pool,
-        k=min(CYNC_CMD_BROADCASTS, len(tcp_pool)),
-    )
+    tcp_connections = _pick_command_sessions(tcp_pool, target_id, sub_id)
     for bridge_device in tcp_connections:
         if bridge_device.ready_to_control or bridge_device.mitm_mode:
             cmsg_id = bridge_device.get_ctrl_msg_id_bytes()[0]
@@ -1691,6 +1725,8 @@ class CyncDevice:
     metadata: Optional[DeviceTypeInfo] = None
     entities: Optional[Dict[int, EntityState]] = None
     last_valid_state_ts: float = 0
+    # len(stale_voters): how many bridges called this device stale since its
+    # last valid report.
     num_late_states: int = 0
     mqtt_metadata = None
     tcp_session: Optional["CyncTCPSession"] = None
@@ -1719,6 +1755,9 @@ class CyncDevice:
         entities: Optional[Dict[int, "EntityState"]] = None,
     ):
         self.control_bytes = bytes([0x00, 0x00])
+        # IPs of the bridges that called this device stale since its last valid
+        # report. See _count_stale_votes().
+        self.stale_voters: Set[str] = set()
         if dev_id is None:
             raise ValueError("ID must be provided to constructor")
         self.id = dev_id
@@ -2089,12 +2128,47 @@ class CyncDevice:
     def __str__(self):
         return f"CyncDevice:{self.id}:"
 
+    def _count_stale_votes(self) -> Tuple[bool, str]:
+        """Whether enough bridges report this device stale to call it offline,
+        plus the tally for the log.
+
+        It takes a strict majority of the bridges connected right now; a lone
+        bridge decides alone. Not all of them: a bridge only reports devices
+        it has heard from, so one that never mentions a dead bulb would keep
+        it online for good. Votes are per bridge rather than per report, so
+        one bridge repeating itself cannot outvote the others.
+        """
+        live = {s.ip_address for s in g.ncync_server.get_dev_tcp_pool_sync()}
+        votes = len(self.stale_voters & live)
+        quorum = len(live) // 2 + 1
+        return (
+            votes >= quorum,
+            f"stale votes {votes}, needs {quorum} of {len(live)} bridges",
+        )
+
+    def revote_stale(self) -> bool:
+        """Count the existing votes again, after the pool shrank. Returns True
+        if that marked the device offline. See nCyncServer.revote_offline()."""
+        if not self.stale_voters or not self.online:
+            return False
+        passes, tally = self._count_stale_votes()
+        if not passes:
+            return False
+        self.online = False
+        logger.warning(f"{self.lp} marked OFFLINE after a bridge left ({tally})")
+        return True
+
     async def handle_entity_update(
         self,
         e_state: EntityState,
         from_pkt: Optional[str] = None,
+        bridge: Optional["CyncTCPSession"] = None,
     ) -> bool:
-        """Extracted status packet parsing, handles MQTT publishing and device state changes."""
+        """Extracted status packet parsing, handles MQTT publishing and device state changes.
+
+        bridge: the session that relayed this report, i.e. whose vote it is
+        when the report is stale. Defaults to relay_source.
+        """
         ts = time.time()
         is_recent = bool(e_state.recently_seen)
         sub_fmt_str = (
@@ -2110,30 +2184,20 @@ class CyncDevice:
             logger.debug(
                 f"{self.lp}{sub_fmt_str} seems to have STALE data (no BT mesh activity)"
             )
-            self.num_late_states += 1
-            tcp_pool = await g.ncync_server.get_dev_tcp_pool()
-            tcp_count = len(tcp_pool) or 1
-            # With one TCP node, stale data immediately marks offline.
-            # With multiple TCP nodes, wait until stale reports match node count.
-            should_mark_offline = tcp_count == 1 or self.num_late_states >= tcp_count
-            if should_mark_offline:
+            voter = bridge or self.relay_source
+            if voter is not None:
+                self.stale_voters.add(voter.ip_address)
+            self.num_late_states = len(self.stale_voters)
+            passes, tally = self._count_stale_votes()
+            if passes:
                 if self.online:
                     self.online = False
-                    logger.warning(
-                        f"{self.lp}{sub_fmt_str} marked OFFLINE "
-                        f"(stale state count {self.num_late_states} / num tcp nodes {tcp_count})"
-                    )
+                    logger.warning(f"{self.lp}{sub_fmt_str} marked OFFLINE ({tally})")
                 else:
-                    logger.warning(
-                        f"{self.lp}{sub_fmt_str} is still marked as {'ONLINE' if self.online else 'OFFLINE'} -> "
-                        f"(stale state count {self.num_late_states} / num tcp nodes {tcp_count})"
-                    )
+                    logger.debug(f"{self.lp}{sub_fmt_str} is still OFFLINE ({tally})")
                 return True
-            else:
-                logger.debug(
-                    f"{self.lp} recently seeen: {is_recent} but its marked as shouldnt be offline: "
-                    f"stale state count {self.num_late_states} / num tcp nodes {tcp_count}\nTCP pool: {tcp_pool}"
-                )
+            logger.debug(f"{self.lp}{sub_fmt_str} not marked offline yet ({tally})")
+            return False
 
         if not self.online:
             logger.info(
@@ -2144,6 +2208,7 @@ class CyncDevice:
         # valid states are used to gauge CyncLAN health, if no valid states are received within a configured time limit
         # the bridge device 'Should restart?' sensor will be turned on. Trying to catch an edge case where CyncLAN stalls
         g.last_valid_state_ts = self.last_valid_state_ts = ts
+        self.stale_voters.clear()
         self.num_late_states = 0
         self.entities[e_state.sub_id] = e_state
         g.ncync_server.node_devices[self.id] = self
@@ -3366,6 +3431,7 @@ class CyncTCPSession:
         self.messages = MessageCache()
         self.xa3_msg_id: bytes = bytes([0x00, 0x00, 0x00])
         self.queue_id: bytes = b""
+        self._unknown_mesh_ids: Dict[int, int] = {}
         self.ip_address: Optional[str] = ip_address
         self.read_lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
@@ -3393,6 +3459,7 @@ class CyncTCPSession:
         self.closing = False
         self.xa3_msg_id: bytes = bytes([0x00, 0x00, 0x00])
         self.queue_id: bytes = b""
+        self._unknown_mesh_ids: Dict[int, int] = {}
         self.first_83_packet_checksum: Optional[int] = None
         self.ready_to_control = False
         self.protocol_version_str: Optional[str] = None
@@ -4039,7 +4106,12 @@ class CyncTCPSession:
             loop_lp = f"{lp}loop {loop_count}:"
             data_len = len(data)
             length_needed = data_len
-            if data[0] in PacketBuilder.ALL_HEADERS:
+            # An activation request only ever comes before the login that sets
+            # queue_id. After that a leading 0x03 is junk like any other.
+            is_activation = (
+                data[0] in PacketBuilder.DEVICE_REQUEST_X03 and not self.queue_id
+            )
+            if data[0] in PacketBuilder.ALL_HEADERS or is_activation:
                 if data_len > 4:
                     # [0:Header] [1] [2] [3:Multiplier] [4:Length]
                     pkt_len_multiplier = data[3]
@@ -4178,6 +4250,38 @@ class CyncTCPSession:
                 f"{lp} sent UNKNOWN HEADER! Don't know how to respond! {data.hex(' ')}"
             )
 
+    async def _handle_03_activation(self, raw_data: bytes, lp: str) -> None:
+        """A factory-reset Wi-Fi device asking for an id and auth code.
+
+        03 | 4B length | 03 | 00 06 | Wi-Fi MAC | ... | 32 hex chars | 00
+
+        The cloud normally answers this. Without an answer the device repeats
+        it every 15 seconds and never logs in. Protocol and fix by @jsandai,
+        baudneo/cync-lan#63.
+        """
+        mac_len = int.from_bytes(raw_data[6:8], "big")
+        wifi_mac = (
+            raw_data[8 : 8 + mac_len].hex(":").upper() if mac_len == 6 else "unknown"
+        )
+        if self.mitm_mode:
+            logger.debug(
+                f"{lp} ACTIVATION request from Wi-Fi MAC {wifi_mac}, leaving it to the cloud"
+            )
+            return
+        # The device only repeats these back in its login, which is not
+        # checked. The id becomes the session's queue_id, so it has to be
+        # unique among sessions; positive and non-zero like the cloud's own.
+        in_use = {s.queue_id for s in g.ncync_server.tcp_connections.values() if s}
+        device_id = bytes(4)
+        while device_id == bytes(4) or device_id in in_use:
+            device_id = (secrets.randbits(31)).to_bytes(4, "big")
+        logger.info(
+            f"{lp} ACTIVATION request from Wi-Fi MAC {wifi_mac} (first contact after "
+            f"a factory reset), assigning id {device_id.hex(' ')}"
+        )
+        auth_code = secrets.token_hex(8).upper().encode()
+        await self.write(PacketBuilder.build_03_ack(device_id, auth_code))
+
     async def _dispatch_device_request(
         self,
         pkt_type: int,
@@ -4189,7 +4293,10 @@ class CyncTCPSession:
         lp: str,
     ):
         """Routes device requests to their specific parsing logic."""
-        if pkt_type == 0x23:
+        if pkt_type == 0x03:
+            await self._handle_03_activation(raw_data, lp)
+
+        elif pkt_type == 0x23:
             self.queue_id = raw_data[6:10]
             self.tasks.dev_conn_watcher = asyncio.create_task(
                 self.connection_watcher_task(ConnectionType.device),
@@ -4545,11 +4652,15 @@ class CyncTCPSession:
                     )
                     e_state_.recently_seen = recently_seen
                     logger.debug(f"{lp} Internal STATUS for {e_state_}")
-                    await cync_device.handle_entity_update(e_state_, from_pkt=from_pkt)
+                    await cync_device.handle_entity_update(
+                        e_state_, from_pkt=from_pkt, bridge=self
+                    )
         else:
             parsed_state.name = cync_device.name
             logger.debug(f"{lp} Internal STATUS for {parsed_state}")
-            await cync_device.handle_entity_update(parsed_state, from_pkt=from_pkt)
+            await cync_device.handle_entity_update(
+                parsed_state, from_pkt=from_pkt, bridge=self
+            )
 
         # Checksum Stream Logic, the LED light controller sends 0x83 in a stream of data with checksum mismatches
         # if list(packet_data[9:12]) == [17, 17, 17]:
@@ -4934,6 +5045,7 @@ class CyncTCPSession:
                             await node_repr.handle_entity_update(
                                 e_state_,
                                 from_pkt="0x73",
+                                bridge=self,
                             )
                 else:
                     # Standard single endpoint
@@ -4951,15 +5063,23 @@ class CyncTCPSession:
                     await node_repr.handle_entity_update(
                         e_state,
                         from_pkt="0x73",
+                        bridge=self,
                     )
 
             else:
-                logger.warning(
-                    f"{lp} Received MeshInfo for unknown device ID: "
-                    f"{dev_id} -> You need to export a new config file from the cloud!"
-                )
-                if g.mqtt_client:
-                    g.mqtt_client.report_unknown_device_id(dev_id)
+                # MeshInfo is asked for on a timer, and a device that never makes
+                # it into the config - a neighbour's, or one removed from the
+                # account - is in every reply. Each report can lead to a cloud
+                # export, so stop after a few per connection.
+                sightings = self._unknown_mesh_ids.get(dev_id, 0) + 1
+                self._unknown_mesh_ids[dev_id] = sightings
+                if sightings <= MAX_UNKNOWN_DEVICE_REPORTS:
+                    logger.warning(
+                        f"{lp} Received MeshInfo for unknown device ID: "
+                        f"{dev_id} -> You need to export a new config file from the cloud!"
+                    )
+                    if g.mqtt_client:
+                        g.mqtt_client.report_unknown_device_id(dev_id)
 
             i += entry_len
 
@@ -5024,6 +5144,39 @@ class CyncTCPSession:
         # send mesh info request
         await asyncio.sleep(1.5)
         await self.ask_for_mesh_info()
+        self.start_mesh_refresh()
+
+    def start_mesh_refresh(self) -> None:
+        """Ask for mesh info again every CYNC_MESH_REFRESH_SECS (0 = never).
+
+        Bridges push status changes, including the stale flag that marks a
+        dead device offline, only for about three minutes after being asked
+        for mesh info. Asking only on connect meant a bulb switched off at the
+        wall later than that stayed on in Home Assistant for good. Found and
+        measured by @crdson93 (baudneo/cync-lan#39, #43): 0 of 8 bulbs went
+        offline without the refresh, 20 of 20 with it at 90 seconds.
+        """
+        interval = g.env.mesh_refresh_secs
+        old = self.tasks.mesh_refresh
+        if old is not None and not old.done():
+            old.cancel()
+            self.tasks.mesh_refresh = None
+        if interval <= 0:
+            return
+        self.tasks.mesh_refresh = asyncio.create_task(
+            self._mesh_refresh_task(interval), name=f"mesh_refresh-{self.ip_address}"
+        )
+
+    async def _mesh_refresh_task(self, interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            if self.is_closed():
+                return
+            # ask_for_mesh_info() stays silent in capture mode by itself, and
+            # has already logged a timeout. One failed write is no reason to
+            # stop asking a bridge that may well still be there.
+            with contextlib.suppress(TimeoutError):
+                await self.ask_for_mesh_info()
 
     async def connection_watcher_task(self, conn_type: ConnectionType):
         """Go through the callback queue and remove any callbacks that are older than 5 minutes"""
@@ -5327,6 +5480,10 @@ class CyncTCPSession:
                 g.ncync_server.tcp_connections[self.ip_address] = self
             else:
                 g.ncync_server.tcp_connections[self.ip_address] = g_dev
+
+        if not self.is_app:
+            # The pool just shrank, so votes already cast may now be enough.
+            g.ncync_server.revote_offline()
 
     @property
     def reader(self):
