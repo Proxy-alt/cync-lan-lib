@@ -7,6 +7,15 @@ Assistant `cync_lan` custom_component's own version scheme - all three are
 versioned and released separately. See the root `README.md`/`RELEASING.md`
 on `feature/ha-custom-component` for how the three artifacts relate.
 
+### 0.17.1
+
+**Both outlets of a dual plug are found on accounts with a ten-digit home ID.**
+The home ID was assumed to be nine digits long. With ten, both outlets were
+read as the same endpoint and one was dropped. Devices whose ID does not start
+with their home's ID are now skipped with a warning
+([#28](https://github.com/Proxy-alt/cync-lan-lib/pull/28), contributed by
+@iReadTOS; [cync-lan#58](https://github.com/Proxy-alt/cync-lan/issues/58)).
+
 ### 0.17.0
 
 Fixes from [baudneo/cync-lan](https://github.com/baudneo/cync-lan), the
