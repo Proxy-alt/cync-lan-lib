@@ -3397,7 +3397,7 @@ class CyncTCPSession:
     mitm_mode: bool = False
     passthrough: bool = False
     messages: MessageCache
-    read_cache = []
+    read_cache: List[CacheData]
     needs_more_data = False
     is_app: bool
     node: Optional[CyncDevice] = None
@@ -3429,6 +3429,8 @@ class CyncTCPSession:
         self.device_type_id: Optional[int] = None
         self.device_timestamp: Optional[str] = None
         self.messages = MessageCache()
+        # Per connection. A list on the class is shared by every connection.
+        self.read_cache = []
         self.xa3_msg_id: bytes = bytes([0x00, 0x00, 0x00])
         self.queue_id: bytes = b""
         self._unknown_mesh_ids: Dict[int, int] = {}
@@ -3469,6 +3471,9 @@ class CyncTCPSession:
         self.device_type_id: Optional[int] = None
         self.device_timestamp: Optional[str] = None
         self.messages = MessageCache()
+        # Half a packet from the old connection is no start for the new one.
+        self.read_cache = []
+        self.needs_more_data = False
         self.lp = f"{self.ip_address}:"
         self.tasks = Tasks()
         if self.mitm_mode is True:
