@@ -116,6 +116,37 @@ async def test_three_way_splits_inside_the_first_header(first: int):
     assert session.queue_id == b"\xaa\xbb\xcc\xdd"
 
 
+@pytest.mark.parametrize("cut", range(1, len(FIRST)))
+async def test_two_connections_do_not_share_half_packets(cut: int, monkeypatch):
+    """Two devices log in at the same moment, each in two reads. The buffer used
+    to be a list on the class, so the second half of one device's packet was
+    joined to the first half of the other's.
+
+    It starts out empty here, as in a new process. After about 20 reads,
+    trimming gave each connection a list of its own, so once other tests had
+    run, this one could not fail.
+    """
+    monkeypatch.setattr(devices.CyncTCPSession, "read_cache", [], raising=False)
+    one, other = _session(), _session()
+    await one.parse_raw_data(FIRST[:cut])
+    await other.parse_raw_data(SECOND[:cut])
+    await one.parse_raw_data(FIRST[cut:])
+    await other.parse_raw_data(SECOND[cut:])
+    for session in (one, other):
+        await session.tasks.cancel_all()
+    assert one.queue_id == b"\x39\x87\xc8\x57"
+    assert other.queue_id == b"\xaa\xbb\xcc\xdd"
+
+
+async def test_a_reconnect_forgets_the_half_packet_before_it():
+    session = _session()
+    await session.parse_raw_data(FIRST[:20])
+    await session.existing_init()
+    await session.parse_raw_data(SECOND)
+    await session.tasks.cancel_all()
+    assert session.queue_id == b"\xaa\xbb\xcc\xdd"
+
+
 async def test_leading_junk_resynchronises_without_losing_the_packets():
     """The resync branch, from a real capture: four junk bytes in front of an
     otherwise valid stream. Without it the whole buffer was handed to the
