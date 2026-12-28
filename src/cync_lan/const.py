@@ -70,10 +70,17 @@ __all__ = [
 YES_ANSWER = ("true", "1", "yes", "y", "t", 1, "on", "o")
 try:
     tz_str = str(tzlocal.get_localzone())
-    LOCAL_TZ = zoneinfo.ZoneInfo(tz_str if tz_str != "local" else "UTC")
 except Exception:
-    logging.warning(f"Could not resolve local timezone ({tz_str!r}); defaulting to UTC")
+    tz_str = "local"
+if tz_str == "local":
+    logging.warning("tzlocal could not resolve a local timezone; defaulting to UTC")
     LOCAL_TZ = zoneinfo.ZoneInfo("UTC")
+else:
+    try:
+        LOCAL_TZ = zoneinfo.ZoneInfo(tz_str)
+    except Exception:
+        logging.warning(f"Could not resolve local timezone ({tz_str!r}); defaulting to UTC")
+        LOCAL_TZ = zoneinfo.ZoneInfo("UTC")
 CYNC_LOG_NAME: str = "cync_lan"
 
 LOG_FORMATTER = logging.Formatter(
